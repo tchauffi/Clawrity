@@ -83,9 +83,7 @@ class TaskStore:
 
     def get(self, task_id: str) -> Task | None:
         """Fetch a single task by id, or ``None``."""
-        row = self._conn.execute(
-            "SELECT * FROM tasks WHERE id = ?", (task_id,)
-        ).fetchone()
+        row = self._conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return Task.from_db_row(dict(row)) if row else None
 
     def list(

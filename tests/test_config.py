@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,6 @@ from clawrity.config import (
     load_config,
     save_config,
 )
-
 
 # ── Provider enum ──────────────────────────────────────────────────────────
 
@@ -118,9 +116,7 @@ def test_save_and_load_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     assert loaded.storage.path == original.storage.path
 
 
-def test_load_config_missing_file_returns_defaults(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def test_load_config_missing_file_returns_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("clawrity.config.CONFIG_PATH", tmp_path / "nope.toml")
     cfg = load_config()
     assert cfg == ClawrityConfig()

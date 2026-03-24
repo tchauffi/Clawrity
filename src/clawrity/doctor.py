@@ -61,8 +61,10 @@ def run_doctor() -> bool:
     if cfg.llm.provider in KEYED_PROVIDERS:
         env_name = ENV_KEY_NAMES.get(cfg.llm.provider, "")
         has_key = bool(cfg.llm.api_key) or bool(os.environ.get(env_name))
-        detail = "set in config" if cfg.llm.api_key else (
-            f"found in ${env_name}" if has_key else f"missing — set in config or ${env_name}"
+        detail = (
+            "set in config"
+            if cfg.llm.api_key
+            else (f"found in ${env_name}" if has_key else f"missing — set in config or ${env_name}")
         )
         checks.append(_check("API key", has_key, detail))
     else:

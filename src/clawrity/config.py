@@ -9,7 +9,6 @@ from __future__ import annotations
 import enum
 import tomllib
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -20,7 +19,7 @@ CONFIG_PATH = CLAWRITY_DIR / "config.toml"
 # ── Provider presets ────────────────────────────────────────────────────────
 
 
-class Provider(str, enum.Enum):
+class Provider(enum.StrEnum):
     """Supported LLM provider families."""
 
     OPENAI = "openai"
@@ -64,9 +63,9 @@ _LITELLM_PREFIX: dict[Provider, str] = {
     Provider.GOOGLE: "gemini",
     Provider.MISTRAL: "mistral",
     Provider.OLLAMA: "ollama",
-    Provider.LM_STUDIO: "openai",      # LM Studio is OpenAI-compatible
+    Provider.LM_STUDIO: "openai",  # LM Studio is OpenAI-compatible
     Provider.OPENROUTER: "openrouter",
-    Provider.CUSTOM: "openai",          # custom endpoints are OpenAI-compatible
+    Provider.CUSTOM: "openai",  # custom endpoints are OpenAI-compatible
 }
 
 # Default base URLs for local providers.

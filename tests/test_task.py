@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
 from clawrity.store import TaskStore
 from clawrity.task import Priority, Status, Task
-
 
 # ── Task model ──────────────────────────────────────────────────────────────
 
@@ -51,7 +50,7 @@ class TestTask:
             priority=Priority.HIGH,
             acceptance_criteria=["a", "b"],
             tags=["work", "urgent"],
-            due_date=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            due_date=datetime(2026, 6, 1, tzinfo=UTC),
         )
         json_str = t.model_dump_json()
         t2 = Task.model_validate_json(json_str)
@@ -68,7 +67,7 @@ class TestTask:
             priority=Priority.HIGH,
             acceptance_criteria=["a", "b"],
             tags=["work", "urgent"],
-            due_date=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            due_date=datetime(2026, 6, 1, tzinfo=UTC),
         )
         d = t.to_db_dict()
         t2 = Task.from_db_row(d)

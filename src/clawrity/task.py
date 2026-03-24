@@ -9,20 +9,20 @@ from __future__ import annotations
 
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _new_id() -> str:
     return uuid.uuid4().hex
 
 
-class Status(str, enum.Enum):
+class Status(enum.StrEnum):
     """Lifecycle states a task moves through."""
 
     INBOX = "inbox"  # just captured, not yet clarified
@@ -32,7 +32,7 @@ class Status(str, enum.Enum):
     DROPPED = "dropped"
 
 
-class Priority(str, enum.Enum):
+class Priority(enum.StrEnum):
     """Simple priority levels (can be refined by frameworks later)."""
 
     NONE = "none"
