@@ -1,12 +1,12 @@
 [project]
 name = "clawrity"
 version = "0.1.0"
-description = "Add your description here"
+description = "LLM-powered CLI assistant that turns vague intentions into clear, actionable tasks"
 readme = "README.md"
 authors = [
     { name = "Thibaut CHAUFFIER", email = "tchauffi@gmail.com" }
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
