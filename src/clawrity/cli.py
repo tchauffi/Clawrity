@@ -40,10 +40,15 @@ def list_tasks() -> None:
 @main.command()
 def onboard() -> None:
     """Guided setup wizard for LLM provider, storage, and notifications."""
-    click.echo("🚀 Clawrity Onboard — coming soon.")
+    from clawrity.onboard import run_onboard
+
+    run_onboard()
 
 
 @main.command()
 def doctor() -> None:
     """Check configuration health and diagnose issues."""
-    click.echo("🩺 Clawrity Doctor — coming soon.")
+    from clawrity.doctor import run_doctor
+
+    ok = run_doctor()
+    raise SystemExit(0 if ok else 1)
