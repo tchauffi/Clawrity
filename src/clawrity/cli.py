@@ -1,0 +1,49 @@
+"""CLI entrypoint for Clawrity."""
+
+import click
+
+from clawrity import __version__
+
+
+@click.group()
+@click.version_option(version=__version__, prog_name="clawrity")
+def main() -> None:
+    """Clawrity — turn vague intentions into clear, actionable tasks."""
+
+
+@main.command()
+@click.argument("description", required=False)
+def clarify(description: str | None) -> None:
+    """Start a conversational task clarification session."""
+    click.echo("🔍 Task clarification — coming soon.")
+
+
+@main.command()
+@click.argument("description", required=False)
+def decompose(description: str | None) -> None:
+    """Break down a task into subtasks."""
+    click.echo("🧩 Task decomposition — coming soon.")
+
+
+@main.command()
+def prioritize() -> None:
+    """Interactively prioritize your task list."""
+    click.echo("📊 Prioritization — coming soon.")
+
+
+@main.command(name="list")
+def list_tasks() -> None:
+    """List stored tasks."""
+    click.echo("📋 Task list — coming soon.")
+
+
+@main.command()
+def onboard() -> None:
+    """Guided setup wizard for LLM provider, storage, and notifications."""
+    click.echo("🚀 Clawrity Onboard — coming soon.")
+
+
+@main.command()
+def doctor() -> None:
+    """Check configuration health and diagnose issues."""
+    click.echo("🩺 Clawrity Doctor — coming soon.")
