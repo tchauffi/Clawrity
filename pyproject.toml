@@ -3,15 +3,35 @@ name = "clawrity"
 version = "0.1.0"
 description = "LLM-powered CLI assistant that turns vague intentions into clear, actionable tasks"
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Thibaut CHAUFFIER", email = "tchauffi@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+keywords = ["cli", "llm", "productivity", "task-management", "ai-assistant"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Scheduling",
+]
+dependencies = [
+    "click>=8.1",
+    "litellm>=1.0",
+    "pydantic>=2.0",
+    "rich>=13.0",
+]
 
 [project.scripts]
-clawrity = "clawrity:main"
+clawrity = "clawrity.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.9.5,<0.10.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+]
