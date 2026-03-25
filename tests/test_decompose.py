@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from clawrity.agent import build_task
 from clawrity.decompose import _build_subtask, _try_parse_subtasks_json
 from clawrity.task import Priority, Status
 
@@ -87,3 +88,14 @@ def test_build_subtask_minimal():
 def test_build_subtask_invalid_priority():
     task = _build_subtask({"title": "x", "priority": "mega"})
     assert task.priority == Priority.NONE
+
+
+# ── Shared build_task (via agent.py) ──────────────────────────────────────
+
+
+def test_shared_build_task_as_subtask():
+    """build_task from agent.py works as a subtask builder too."""
+    data = json.loads(VALID_JSON)["subtasks"][0]
+    task = build_task(data, parent_id="p1")
+    assert task.title == "Set up CI pipeline"
+    assert task.parent_id == "p1"

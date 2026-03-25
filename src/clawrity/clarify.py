@@ -1,186 +1,131 @@
-"""``clawrity clarify`` — conversational task explicitation.
+"""``clawrity clarify`` — interactive task explicitation agent.
 
 Flow:
 1. User provides a vague description (CLI arg or prompt).
-2. The LLM asks follow-up questions one at a time.
-3. After enough context the LLM produces a structured task summary
-   (JSON with title, description, acceptance_criteria, tags, priority).
-4. User confirms → Task saved to the store.
+2. **Step 1 — Understand**: The agent analyzes the input and asks clarifying
+   questions when uncertain (with multiple-choice options).  The user answers
+   until the agent signals it has enough context.
+3. **Step 2 — Structure**: The agent produces a structured task (shown as panel).
+4. **Step 3 — Refine**: User reviews and can iterate with feedback.
+5. User confirms → Task saved to the store.
 """
 
 from __future__ import annotations
 
-import json
-import queue
-import re
-import threading
-import time
-
-from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
 from rich.table import Table
 
-from clawrity.config import ClawrityConfig, load_config
-from clawrity.llm import Message, chat_stream
+from clawrity.agent import (
+    READY_TAG,
+    AgentConfig,
+    build_task,
+    run_agent,
+    try_extract_json,
+)
+from clawrity.config import ClawrityConfig
 from clawrity.store import TaskStore
-from clawrity.task import Priority, Task
+from clawrity.task import Task
+from clawrity.ui import console
 
-console = Console()
+# ── System prompts ───────────────────────────────────────────────────────
 
+ANALYZE_PROMPT = f"""\
+You are Clawrity, an interactive task-explicitation agent.
 
-def _stream_reply(cfg: ClawrityConfig, messages: list[Message]) -> str:
-    """Stream the LLM reply with a live thinking indicator."""
-    q: queue.Queue = queue.Queue()
+The user will give you a vague, messy, or incomplete task description. \
+Your job is to understand it fully before structuring it.
 
-    def _produce() -> None:
-        try:
-            for chunk in chat_stream(cfg, messages):
-                q.put(chunk)
-        except Exception as exc:
-            q.put(exc)
-        finally:
-            q.put(None)
+## How you work
+1. Start with a brief summary of what you understand (2-3 sentences).
+2. If ANYTHING is ambiguous, unclear, or could be interpreted in multiple ways, \
+ask the user **clarifying questions**.  For each question, propose **numbered \
+options** when possible so the user can quickly pick one.
+3. If the description is already clear enough, skip questions and go to step 4.
+4. When — and ONLY when — you have enough context to proceed, end your \
+message with the exact tag {READY_TAG} on its own line.
 
-    thread = threading.Thread(target=_produce, daemon=True)
-    thread.start()
+## CRITICAL rule about {READY_TAG}
+- If you ask questions, do NOT include {READY_TAG} in the same message. \
+You MUST wait for the user to answer first.
+- Only output {READY_TAG} in a message that contains NO questions — either \
+because the input was already clear, or because the user has answered all \
+your previous questions and you now have full clarity.
 
-    start = time.monotonic()
-    chunks: list[str] = []
-    first_token = False
-    first_content = False
-    has_thinking = False
-    status = console.status("[dim]\N{BRAIN} Thinking...[/dim]", spinner="dots")
-    status.start()
+## Other rules
+- Do NOT make assumptions silently — ask instead.
+- Keep questions concise (max 3-5 questions per round).
+- Always offer numbered options when there are common interpretations, e.g.:
+  1) Option A
+  2) Option B
+  3) Something else (please specify)
+- Write in first person ("I understand that...", "Could you clarify...").
+- Do NOT output JSON — just your analysis and questions in plain text.
+"""
 
-    try:
-        while True:
-            try:
-                item = q.get(timeout=0.1)
-            except queue.Empty:
-                if not first_token:
-                    elapsed = time.monotonic() - start
-                    status.update(f"[dim]\N{BRAIN} Thinking... ({elapsed:.1f}s)[/dim]")
-                continue
+STRUCTURE_PROMPT = """\
+You are Clawrity, an autonomous task-explicitation agent.
 
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
+Based on the analysis you just did, produce the final structured task.
 
-            if not first_token:
-                first_token = True
+## Output
+Respond with ONLY a JSON block — no extra text before or after it.
 
-            if item.type == "thinking":
-                if not has_thinking:
-                    has_thinking = True
-                    status.stop()
-                    console.print("[dim italic]\N{BRAIN} Thinking:[/dim italic]")
-                console.print(item.text, end="", highlight=False, style="dim italic")
-            elif item.type == "content":
-                if not first_content:
-                    first_content = True
-                    elapsed = time.monotonic() - start
-                    if not has_thinking:
-                        status.stop()
-                    else:
-                        console.print()
-                    console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
-                    console.print("[dim]Assistant:[/dim] ", end="")
-                console.print(item.text, end="", highlight=False)
-                chunks.append(item.text)
-    finally:
-        status.stop()
-        thread.join(timeout=5)
+{
+  "title": "short imperative task title (< 80 chars)",
+  "description": "clear, detailed description including any assumptions",
+  "acceptance_criteria": ["concrete verifiable criterion 1", "criterion 2"],
+  "tags": ["tag1", "tag2"],
+  "priority": "none | low | medium | high | urgent"
+}
 
-    console.print()
-    return "".join(chunks).strip()
+Do NOT wrap the JSON in markdown code fences — return raw JSON only.
+"""
 
+REFINE_PROMPT = """\
+You are Clawrity, an autonomous task-explicitation agent.
 
-SYSTEM_PROMPT = """\
-You are Clawrity, a task-clarification assistant.
+The user has reviewed your proposed task and is giving feedback. \
+Revise the task based on their comments and output the updated JSON \
+immediately — do NOT ask questions, just apply the changes.
 
-The user will give you a vague task description. Your job is to help them \
-turn it into a clear, actionable task through a short conversation.
+Respond with ONLY the updated JSON block — no extra text.
 
-## Rules
-- Ask ONE follow-up question at a time.
-- Keep questions short and direct.
-- After 2-5 exchanges (when you have enough context), output a final \
-structured task summary.
-- When you are ready to output the final summary, respond with ONLY a JSON \
-block — no extra text before or after it.
-
-## JSON format (strict)
-```json
 {
   "title": "short task title",
-  "description": "clear, detailed description of what needs to be done",
+  "description": "clear, detailed description",
   "acceptance_criteria": ["criterion 1", "criterion 2"],
   "tags": ["tag1", "tag2"],
   "priority": "none | low | medium | high | urgent"
 }
-```
-
-Do NOT wrap the JSON in markdown code fences — return raw JSON only when you \
-are ready to finalize.
 """
 
-_JSON_PATTERN = re.compile(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.DOTALL)
+
+# ── Domain-specific helpers ──────────────────────────────────────────────
+
+
+def _validate_task_json(obj: dict) -> dict | None:
+    """Return *obj* if it looks like a valid task dict, else ``None``."""
+    return obj if "title" in obj else None
 
 
 def _try_parse_task_json(text: str) -> dict | None:
     """Try to extract a task-JSON object from the assistant's reply."""
-    # First try: the whole message is JSON.
-    try:
-        obj = json.loads(text)
-        if "title" in obj:
-            return obj
-    except (json.JSONDecodeError, TypeError):
-        pass
-
-    # Second try: extract from a markdown code fence.
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fenced:
-        try:
-            obj = json.loads(fenced.group(1))
-            if "title" in obj:
-                return obj
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    # Third try: find the first JSON-ish object.
-    match = _JSON_PATTERN.search(text)
-    if match:
-        try:
-            obj = json.loads(match.group())
-            if "title" in obj:
-                return obj
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    return None
+    return try_extract_json(text, _validate_task_json)
 
 
 def _build_task(data: dict) -> Task:
     """Build a Task from the validated JSON dict."""
-    priority_raw = data.get("priority", "none")
-    try:
-        priority = Priority(priority_raw)
-    except ValueError:
-        priority = Priority.NONE
-
-    return Task(
-        title=data["title"],
-        description=data.get("description", ""),
-        acceptance_criteria=data.get("acceptance_criteria", []),
-        tags=data.get("tags", []),
-        priority=priority,
-    )
+    return build_task(data)
 
 
-def _show_task_summary(task: Task) -> None:
+def _build_clarify_results(data: dict) -> list[Task]:
+    """Wrap a single parsed task dict into a list."""
+    return [build_task(data)]
+
+
+def _show_task_summary(tasks: list[Task]) -> None:
     """Print a Rich panel with the clarified task."""
+    task = tasks[0]
     table = Table(show_header=False, show_lines=False, box=None, padding=(0, 2))
     table.add_column(style="bold cyan")
     table.add_column()
@@ -198,131 +143,44 @@ def _show_task_summary(task: Task) -> None:
     console.print(Panel(table, title="📋  Clarified Task", border_style="green"))
 
 
-def run_clarify(initial_description: str | None = None) -> Task | None:
-    """Run the interactive clarification conversation.
-
-    Returns the saved Task, or None if the user aborts.
-    """
-    cfg = load_config()
-
-    # Get the initial description if not provided.
-    if not initial_description:
-        initial_description = Prompt.ask("[bold]What do you need to do?[/bold]")
-    if not initial_description:
-        console.print("[yellow]Nothing to clarify.[/yellow]")
-        return None
-
-    console.print(
-        Panel(
-            f"[bold]{initial_description}[/bold]\n\n"
-            "[dim]I'll ask a few questions to clarify this task.\n"
-            "Type [bold]/done[/bold] to finish early, [bold]/quit[/bold] to abort.[/dim]",
-            title="🔍  Clarify",
-            border_style="cyan",
-        )
-    )
-
-    messages: list[Message] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": initial_description},
-    ]
-
-    task_data: dict | None = None
-
-    for _turn in range(10):  # hard cap on conversation length
-        # Get assistant reply (streamed live).
-        try:
-            console.print()
-            reply = _stream_reply(cfg, messages)
-        except Exception as exc:
-            console.print(f"[red]LLM error:[/red] {exc}")
-            return None
-
-        messages.append({"role": "assistant", "content": reply})
-
-        # Check if the assistant produced a final summary.
-        task_data = _try_parse_task_json(reply)
-        if task_data:
-            break
-
-        # Get user answer.
-        console.print()
-        answer = Prompt.ask("[bold cyan]You[/bold cyan]")
-
-        if answer.strip().lower() == "/quit":
-            console.print("[yellow]Aborted.[/yellow]")
-            return None
-
-        if answer.strip().lower() == "/done":
-            # Ask the LLM to produce the summary now.
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "That's enough information. Please produce the final JSON task summary now."
-                    ),
-                }
-            )
-            try:
-                console.print()
-                reply = _stream_reply(cfg, messages)
-            except Exception as exc:
-                console.print(f"[red]LLM error:[/red] {exc}")
-                return None
-            messages.append({"role": "assistant", "content": reply})
-            task_data = _try_parse_task_json(reply)
-            break
-
-        messages.append({"role": "user", "content": answer})
-
-    if not task_data:
-        console.print("[yellow]Could not extract a structured task. Try again.[/yellow]")
-        return None
-
-    # Build and show the task.
-    task = _build_task(task_data)
-    console.print()
-    _show_task_summary(task)
-    console.print()
-
-    # Refinement loop — user can chat to tweak, /save to persist, /quit to abort.
-    for _refine in range(10):
-        answer = Prompt.ask(
-            "[bold cyan]You[/bold cyan] "
-            "[dim](/save to persist, /quit to discard, or type feedback)[/dim]"
-        )
-        cmd = answer.strip().lower()
-
-        if cmd in ("/save", "/yes", "/ok"):
-            break
-        if cmd in ("/quit", "/no"):
-            console.print("[yellow]Discarded.[/yellow]")
-            return None
-
-        # Send feedback to the LLM to revise.
-        messages.append({"role": "user", "content": answer})
-        try:
-            console.print()
-            reply = _stream_reply(cfg, messages)
-        except Exception as exc:
-            console.print(f"[red]LLM error:[/red] {exc}")
-            return None
-        messages.append({"role": "assistant", "content": reply})
-
-        revised = _try_parse_task_json(reply)
-        if revised:
-            task_data = revised
-            task = _build_task(task_data)
-            console.print()
-            _show_task_summary(task)
-            console.print()
-        else:
-            console.print()
-
-    # Persist.
+def _persist_clarify(tasks: list[Task], cfg: ClawrityConfig) -> None:
+    """Save the clarified task to the store."""
+    task = tasks[0]
     store = TaskStore(cfg.storage.path)
     task.clarify(task.description, task.acceptance_criteria)
     store.save(task)
-
     console.print(f"[green]✓[/green] Task saved — [bold]{task.id[:8]}[/bold]")
-    return task
+
+
+# ── Agent config & entry point ───────────────────────────────────────────
+
+_CLARIFY_AGENT = AgentConfig(
+    analyze_prompt=ANALYZE_PROMPT,
+    structure_prompt=STRUCTURE_PROMPT,
+    refine_prompt=REFINE_PROMPT,
+    parse_reply=_try_parse_task_json,
+    build_results=_build_clarify_results,
+    show_results=_show_task_summary,
+    persist_results=_persist_clarify,
+    intro_emoji="🔍",
+    intro_title="Clarify",
+    intro_suffix="structuring the task",
+    step1_label="Understanding your request",
+    step2_label="Structuring the task",
+    structure_user_msg="Now produce the structured JSON task.",
+    parse_fail_msg="[yellow]Could not extract a structured task. Try again.[/yellow]",
+)
+
+
+def run_clarify(initial_description: str | None = None) -> Task | None:
+    """Run the autonomous clarification agent.
+
+    Returns the saved Task, or None if the user aborts.
+    """
+    results = run_agent(
+        _CLARIFY_AGENT,
+        initial_description,
+        prompt_label="What do you need to do?",
+        empty_msg="[yellow]Nothing to clarify.[/yellow]",
+    )
+    return results[0] if results else None

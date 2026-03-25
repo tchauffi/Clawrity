@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+from clawrity.agent import build_task, try_extract_json
 from clawrity.clarify import _build_task, _try_parse_task_json
 from clawrity.task import Priority, Status
 
@@ -72,3 +73,32 @@ def test_build_task_minimal():
 def test_build_task_invalid_priority_falls_back():
     task = _build_task({"title": "x", "priority": "super-duper"})
     assert task.priority == Priority.NONE
+
+
+# ── Shared agent helpers (via agent.py) ────────────────────────────────────
+
+
+def test_shared_build_task():
+    """build_task from agent.py produces identical results."""
+    data = json.loads(VALID_JSON)
+    task = build_task(data)
+    assert task.title == "Fix login bug"
+    assert task.priority == Priority.HIGH
+    assert task.parent_id is None
+
+
+def test_shared_build_task_with_parent():
+    task = build_task({"title": "Sub"}, parent_id="abc123")
+    assert task.parent_id == "abc123"
+
+
+def test_try_extract_json_with_validator():
+    """try_extract_json delegates to the validator correctly."""
+    result = try_extract_json(VALID_JSON, lambda obj: obj if "title" in obj else None)
+    assert result is not None
+    assert result["title"] == "Fix login bug"
+
+
+def test_try_extract_json_validator_rejects():
+    result = try_extract_json('{"foo": 1}', lambda obj: obj if "title" in obj else None)
+    assert result is None

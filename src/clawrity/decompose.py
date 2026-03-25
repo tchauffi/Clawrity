@@ -1,142 +1,81 @@
-"""``clawrity decompose`` — break a task into subtasks.
+"""``clawrity decompose`` — interactive task decomposition.
 
 Flow:
 1. User picks an existing task (by id prefix) OR provides a free-text description.
-2. The LLM proposes a list of subtasks as JSON.
-3. User can discuss / refine interactively.
-4. On confirm → subtasks saved with ``parent_id`` pointing to the original.
+2. **Step 1 — Understand**: The agent analyzes the task and asks clarifying
+   questions when uncertain (with multiple-choice options).
+3. **Step 2 — Decompose**: The agent produces structured subtasks (shown as table).
+4. **Step 3 — Refine**: User reviews and can iterate with feedback.
+5. On confirm → subtasks saved with ``parent_id`` pointing to the original.
 """
 
 from __future__ import annotations
 
-import json
-import queue
-import re
-import threading
-import time
-
-from rich.console import Console
-from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
 
+from clawrity.agent import (
+    READY_TAG,
+    AgentConfig,
+    build_task,
+    run_agent,
+    try_extract_json,
+)
 from clawrity.config import ClawrityConfig, load_config
-from clawrity.llm import Message, chat_stream
 from clawrity.store import TaskStore
 from clawrity.task import Priority, Status, Task
+from clawrity.ui import console
 
-console = Console()
+# ── System prompts ───────────────────────────────────────────────────────
 
+ANALYZE_PROMPT = f"""\
+You are Clawrity, an interactive task-decomposition agent.
 
-def _stream_reply(
-    cfg: ClawrityConfig,
-    messages: list[Message],
-    *,
-    quiet: bool = False,
-) -> str:
-    """Stream the LLM reply with a live thinking indicator.
+The user will give you a task to break into subtasks. Your job is to fully \
+understand it before decomposing.
 
-    When *quiet* is True the content tokens are collected silently behind a
-    spinner instead of being printed — useful when we expect structured JSON
-    output (e.g. the subtask list) that will be displayed as a table instead.
-    Thinking tokens are still shown even in quiet mode.
-    """
-    q: queue.Queue = queue.Queue()
+## How you work
+1. Start with a brief summary of what you understand (2-3 sentences).
+2. If ANYTHING is ambiguous — scope, granularity, dependencies, tech choices, \
+or priorities — ask the user **clarifying questions**.  For each question, \
+propose **numbered options** when possible so the user can quickly pick one.
+3. If the task is already clear enough, skip questions and go to step 4.
+4. When — and ONLY when — you have enough context to proceed, end your \
+message with the exact tag {READY_TAG} on its own line.
 
-    def _produce() -> None:
-        try:
-            for chunk in chat_stream(cfg, messages):
-                q.put(chunk)
-        except Exception as exc:
-            q.put(exc)
-        finally:
-            q.put(None)
+## CRITICAL rule about {READY_TAG}
+- If you ask questions, do NOT include {READY_TAG} in the same message. \
+You MUST wait for the user to answer first.
+- Only output {READY_TAG} in a message that contains NO questions — either \
+because the input was already clear, or because the user has answered all \
+your previous questions and you now have full clarity.
 
-    thread = threading.Thread(target=_produce, daemon=True)
-    thread.start()
+## Other rules
+- Do NOT make assumptions silently — ask instead.
+- Keep questions concise (max 3-5 questions per round).
+- Always offer numbered options when there are common interpretations, e.g.:
+  1) Option A
+  2) Option B
+  3) Something else (please specify)
+- Write in first person ("I see that...", "Could you clarify...").
+- Do NOT output JSON — just your analysis and questions in plain text.
+"""
 
-    start = time.monotonic()
-    chunks: list[str] = []
-    first_token = False
-    first_content = False
-    has_thinking = False
-    label = "Generating" if quiet else "Thinking"
-    status = console.status(f"[dim]\N{BRAIN} {label}...[/dim]", spinner="dots")
-    status.start()
+STRUCTURE_PROMPT = """\
+You are Clawrity, an autonomous task-decomposition agent.
 
-    try:
-        while True:
-            try:
-                item = q.get(timeout=0.1)
-            except queue.Empty:
-                elapsed = time.monotonic() - start
-                if not first_token:
-                    status.update(f"[dim]\N{BRAIN} {label}... ({elapsed:.1f}s)[/dim]")
-                elif quiet and first_content:
-                    status.update(f"[dim]\N{BRAIN} Generating... ({elapsed:.1f}s)[/dim]")
-                continue
+Based on the analysis you just did, produce the final list of subtasks.
 
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-
-            if not first_token:
-                first_token = True
-
-            if item.type == "thinking":
-                if not has_thinking:
-                    has_thinking = True
-                    status.stop()
-                    console.print("[dim italic]\N{BRAIN} Thinking:[/dim italic]")
-                console.print(item.text, end="", highlight=False, style="dim italic")
-            elif item.type == "content":
-                if not first_content:
-                    first_content = True
-                    elapsed = time.monotonic() - start
-                    if has_thinking:
-                        console.print()
-                        console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
-                    if quiet:
-                        # Re-engage spinner for content collection.
-                        if not has_thinking:
-                            status.update(f"[dim]\N{BRAIN} Generating... ({elapsed:.1f}s)[/dim]")
-                        else:
-                            status.start()
-                            status.update("[dim]\N{BRAIN} Generating...[/dim]")
-                    else:
-                        status.stop()
-                        console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
-                        console.print("[dim]Assistant:[/dim] ", end="")
-                if not quiet:
-                    console.print(item.text, end="", highlight=False)
-                chunks.append(item.text)
-    finally:
-        status.stop()
-        thread.join(timeout=5)
-
-    if not quiet:
-        console.print()
-    return "".join(chunks).strip()
-
-
-SYSTEM_PROMPT = """\
-You are Clawrity, a task-decomposition assistant.
-
-The user will give you a task (possibly with a description and acceptance \
-criteria). Your job is to break it down into small, concrete subtasks.
-
-## Rules
+## Guidelines
 - Propose 2-7 subtasks.
 - Each subtask should be independently actionable.
-- Keep subtask titles short (< 80 chars).
-- You may ask ONE clarifying question first if the task is too vague, but \
-prefer to propose subtasks directly when you have enough context.
-- When you output the subtask list, respond with ONLY a JSON block — no extra \
-text before or after it.
+- Keep subtask titles short (< 80 chars), imperative.
+- Descriptions should be detailed enough to start working without further context.
+- Assign priority based on dependency order and impact.
 
-## JSON format (strict)
-```json
+## Output
+Respond with ONLY a JSON block — no extra text before or after it.
+
 {
   "subtasks": [
     {
@@ -148,71 +87,85 @@ text before or after it.
     }
   ]
 }
-```
 
-Do NOT wrap the JSON in markdown code fences — return raw JSON only when you \
-are ready to finalize.
+Do NOT wrap the JSON in markdown code fences — return raw JSON only.
 """
 
-_JSON_PATTERN = re.compile(r"\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", re.DOTALL)
+REFINE_PROMPT = """\
+You are Clawrity, an autonomous task-decomposition agent.
+
+The user has reviewed your proposed subtasks and is giving feedback. \
+Revise the subtask list based on their comments and output the updated JSON \
+immediately — do NOT ask questions, just apply the changes.
+
+Respond with ONLY the updated JSON block — no extra text.
+
+{
+  "subtasks": [
+    {
+      "title": "short subtask title",
+      "description": "what needs to be done",
+      "acceptance_criteria": ["criterion 1"],
+      "tags": ["tag"],
+      "priority": "none | low | medium | high | urgent"
+    }
+  ]
+}
+"""
+
+
+# ── Domain-specific helpers ──────────────────────────────────────────────
+
+# Module-level state set by run_decompose and read by callbacks.
+_parent_id: str | None = None
+_parent_task: Task | None = None
+
+
+def _validate_subtasks_json(obj: dict) -> list[dict] | None:
+    """Return the subtask list if *obj* contains valid subtask data."""
+    subs = obj.get("subtasks")
+    if isinstance(subs, list) and subs and "title" in subs[0]:
+        return subs
+    return None
 
 
 def _try_parse_subtasks_json(text: str) -> list[dict] | None:
     """Try to extract a subtasks JSON array from the assistant's reply."""
-
-    def _extract(obj: dict) -> list[dict] | None:
-        subs = obj.get("subtasks")
-        if isinstance(subs, list) and subs and "title" in subs[0]:
-            return subs
-        return None
-
-    # First try: whole message is JSON.
-    try:
-        obj = json.loads(text)
-        if isinstance(obj, dict):
-            return _extract(obj)
-    except (json.JSONDecodeError, TypeError):
-        pass
-
-    # Second try: fenced code block.
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if fenced:
-        try:
-            obj = json.loads(fenced.group(1))
-            if isinstance(obj, dict):
-                return _extract(obj)
-        except (json.JSONDecodeError, TypeError):
-            pass
-
-    # Third try: find a JSON object with "subtasks" key.
-    for match in _JSON_PATTERN.finditer(text):
-        try:
-            obj = json.loads(match.group())
-            if isinstance(obj, dict):
-                result = _extract(obj)
-                if result:
-                    return result
-        except (json.JSONDecodeError, TypeError):
-            continue
-
-    return None
+    return try_extract_json(text, _validate_subtasks_json)
 
 
 def _build_subtask(data: dict, parent_id: str | None = None) -> Task:
     """Build a Task from a subtask dict."""
-    priority_raw = data.get("priority", "none")
-    try:
-        priority = Priority(priority_raw)
-    except ValueError:
-        priority = Priority.NONE
+    return build_task(data, parent_id=parent_id)
 
-    return Task(
-        title=data["title"],
-        description=data.get("description", ""),
-        acceptance_criteria=data.get("acceptance_criteria", []),
-        tags=data.get("tags", []),
-        priority=priority,
-        parent_id=parent_id,
+
+def _build_decompose_results(data: list[dict]) -> list[Task]:
+    """Convert parsed subtask dicts into Task objects."""
+    return [build_task(sd, parent_id=_parent_id) for sd in data]
+
+
+def _show_subtasks(subtasks: list[Task]) -> None:
+    """Print the proposed subtasks."""
+    table = Table(title="Proposed Subtasks", show_lines=True)
+    table.add_column("#", style="bold cyan", width=4)
+    table.add_column("Title", style="bold")
+    table.add_column("Priority", width=8)
+    table.add_column("Description")
+
+    for i, st in enumerate(subtasks, 1):
+        table.add_row(str(i), st.title, st.priority.value, st.description)
+
+    console.print(table)
+
+
+def _persist_decompose(tasks: list[Task], cfg: ClawrityConfig) -> None:
+    """Save all subtasks to the store."""
+    store = TaskStore(cfg.storage.path)
+    for st in tasks:
+        store.save(st)
+    console.print(
+        f"[green]✓[/green] {len(tasks)} subtasks saved"
+        + (f" under [bold]{_parent_task.title}[/bold]" if _parent_task else "")
     )
 
 
@@ -275,168 +228,58 @@ def _pick_task(store: TaskStore) -> Task | None:
     return None
 
 
-def _show_subtasks(subtasks: list[Task]) -> None:
-    """Print the proposed subtasks."""
-    table = Table(title="Proposed Subtasks", show_lines=True)
-    table.add_column("#", style="bold cyan", width=4)
-    table.add_column("Title", style="bold")
-    table.add_column("Priority", width=8)
-    table.add_column("Description")
+# ── Agent config & entry point ───────────────────────────────────────────
 
-    for i, st in enumerate(subtasks, 1):
-        table.add_row(str(i), st.title, st.priority.value, st.description)
-
-    console.print(table)
+_DECOMPOSE_AGENT = AgentConfig(
+    analyze_prompt=ANALYZE_PROMPT,
+    structure_prompt=STRUCTURE_PROMPT,
+    refine_prompt=REFINE_PROMPT,
+    parse_reply=_try_parse_subtasks_json,
+    build_results=_build_decompose_results,
+    show_results=_show_subtasks,
+    persist_results=_persist_decompose,
+    intro_emoji="🧩",
+    intro_title="Decompose",
+    intro_suffix="decomposing",
+    step1_label="Understanding the task",
+    step2_label="Structuring subtasks",
+    structure_user_msg="Now produce the structured JSON subtask list.",
+    parse_fail_msg="[yellow]Could not extract subtasks. Try again.[/yellow]",
+    prepare_description=lambda d: f"Please decompose this task:\n\n{d}",
+)
 
 
 def run_decompose(description: str | None = None) -> list[Task] | None:
-    """Run the interactive decomposition session.
+    """Run the autonomous decomposition agent.
 
     Returns the saved subtasks, or None if the user aborts.
     """
-    cfg = load_config()
-    store = TaskStore(cfg.storage.path)
+    global _parent_id, _parent_task
 
-    parent_task: Task | None = None
-
-    if not description:
-        # Try to pick an existing task.
-        parent_task = _pick_task(store)
-        if parent_task:
-            description = _format_task_context(parent_task)
-            console.print(
-                Panel(
-                    f"[bold]{parent_task.title}[/bold]\n\n"
-                    "[dim]I'll break this task into subtasks.\n"
-                    "Type [bold]/done[/bold] to finish early, "
-                    "[bold]/quit[/bold] to abort.[/dim]",
-                    title="🧩  Decompose",
-                    border_style="cyan",
-                )
-            )
-        else:
-            description = Prompt.ask("[bold]Describe the task to decompose[/bold]")
+    _parent_task = None
+    _parent_id = None
 
     if not description:
-        console.print("[yellow]Nothing to decompose.[/yellow]")
-        return None
+        cfg = load_config()
+        store = TaskStore(cfg.storage.path)
+        _parent_task = _pick_task(store)
+        if _parent_task:
+            description = _format_task_context(_parent_task)
+            _parent_id = _parent_task.id
 
-    if not parent_task:
-        console.print(
-            Panel(
-                f"[bold]{description}[/bold]\n\n"
-                "[dim]I'll break this into subtasks.\n"
-                "Type [bold]/done[/bold] to finish early, "
-                "[bold]/quit[/bold] to abort.[/dim]",
-                title="🧩  Decompose",
-                border_style="cyan",
-            )
-        )
+    if not description:
+        # No parent picked — let run_agent prompt the user.
+        pass
 
-    messages: list[Message] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Please decompose this task:\n\n{description}"},
-    ]
-
-    subtask_data: list[dict] | None = None
-
-    for _turn in range(10):
-        try:
-            reply = _stream_reply(cfg, messages, quiet=True)
-        except Exception as exc:
-            console.print(f"[red]LLM error:[/red] {exc}")
-            return None
-
-        messages.append({"role": "assistant", "content": reply})
-
-        # Check if the assistant produced subtasks.
-        subtask_data = _try_parse_subtasks_json(reply)
-        if subtask_data:
-            break
-
-        # Not JSON — show the text that was collected silently.
-        console.print(f"[dim]Assistant:[/dim] {reply}")
-        console.print()
-        answer = Prompt.ask("[bold cyan]You[/bold cyan]")
-
-        if answer.strip().lower() == "/quit":
-            console.print("[yellow]Aborted.[/yellow]")
-            return None
-
-        if answer.strip().lower() == "/done":
-            messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "That's enough context. Please produce the final JSON subtasks list now."
-                    ),
-                }
-            )
-            try:
-                reply = _stream_reply(cfg, messages, quiet=True)
-            except Exception as exc:
-                console.print(f"[red]LLM error:[/red] {exc}")
-                return None
-            messages.append({"role": "assistant", "content": reply})
-            subtask_data = _try_parse_subtasks_json(reply)
-            break
-
-        messages.append({"role": "user", "content": answer})
-
-    if not subtask_data:
-        console.print("[yellow]Could not extract subtasks. Try again.[/yellow]")
-        return None
-
-    # Build subtask objects.
-    parent_id = parent_task.id if parent_task else None
-    subtasks = [_build_subtask(sd, parent_id=parent_id) for sd in subtask_data]
-
-    # Show and confirm.
-    console.print()
-    _show_subtasks(subtasks)
-    console.print()
-
-    # Refinement loop — user can chat to tweak, /save to persist, /quit to abort.
-    for _refine in range(10):
-        answer = Prompt.ask(
-            "[bold cyan]You[/bold cyan] "
-            "[dim](/save to persist, /quit to discard, or type feedback)[/dim]"
-        )
-        cmd = answer.strip().lower()
-
-        if cmd in ("/save", "/yes", "/ok"):
-            break
-        if cmd in ("/quit", "/no"):
-            console.print("[yellow]Discarded.[/yellow]")
-            return None
-
-        # Send feedback to the LLM to revise.
-        messages.append({"role": "user", "content": answer})
-        try:
-            reply = _stream_reply(cfg, messages, quiet=True)
-        except Exception as exc:
-            console.print(f"[red]LLM error:[/red] {exc}")
-            return None
-        messages.append({"role": "assistant", "content": reply})
-
-        revised = _try_parse_subtasks_json(reply)
-        if revised:
-            subtask_data = revised
-            subtasks = [_build_subtask(sd, parent_id=parent_id) for sd in subtask_data]
-            console.print()
-            _show_subtasks(subtasks)
-            console.print()
-        else:
-            # LLM responded with text — show what was collected.
-            console.print(f"[dim]Assistant:[/dim] {reply}")
-            console.print()
-
-    # Persist.
-    for st in subtasks:
-        store.save(st)
-
-    console.print(
-        f"[green]✓[/green] {len(subtasks)} subtasks saved"
-        + (f" under [bold]{parent_task.title}[/bold]" if parent_task else "")
+    results = run_agent(
+        _DECOMPOSE_AGENT,
+        description,
+        prompt_label="Describe the task to decompose",
+        empty_msg="[yellow]Nothing to decompose.[/yellow]",
     )
-    return subtasks
+
+    # If the user described a task free-hand (no parent picked) but we got
+    # description from run_agent's own prompt, _parent_id stays None — which
+    # is the correct behaviour.
+
+    return results
