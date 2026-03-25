@@ -10,7 +10,10 @@ Flow:
 from __future__ import annotations
 
 import json
+import queue
 import re
+import threading
+import time
 
 from rich.console import Console
 from rich.panel import Panel
@@ -25,14 +28,95 @@ from clawrity.task import Priority, Status, Task
 console = Console()
 
 
-def _stream_reply(cfg: ClawrityConfig, messages: list[Message]) -> str:
-    """Stream the LLM reply to the console, return the full text."""
+def _stream_reply(
+    cfg: ClawrityConfig,
+    messages: list[Message],
+    *,
+    quiet: bool = False,
+) -> str:
+    """Stream the LLM reply with a live thinking indicator.
+
+    When *quiet* is True the content tokens are collected silently behind a
+    spinner instead of being printed — useful when we expect structured JSON
+    output (e.g. the subtask list) that will be displayed as a table instead.
+    Thinking tokens are still shown even in quiet mode.
+    """
+    q: queue.Queue = queue.Queue()
+
+    def _produce() -> None:
+        try:
+            for chunk in chat_stream(cfg, messages):
+                q.put(chunk)
+        except Exception as exc:
+            q.put(exc)
+        finally:
+            q.put(None)
+
+    thread = threading.Thread(target=_produce, daemon=True)
+    thread.start()
+
+    start = time.monotonic()
     chunks: list[str] = []
-    console.print("[dim]Assistant:[/dim] ", end="")
-    for chunk in chat_stream(cfg, messages):
-        console.print(chunk, end="", highlight=False)
-        chunks.append(chunk)
-    console.print()  # newline after streaming
+    first_token = False
+    first_content = False
+    has_thinking = False
+    label = "Generating" if quiet else "Thinking"
+    status = console.status(f"[dim]\N{BRAIN} {label}...[/dim]", spinner="dots")
+    status.start()
+
+    try:
+        while True:
+            try:
+                item = q.get(timeout=0.1)
+            except queue.Empty:
+                elapsed = time.monotonic() - start
+                if not first_token:
+                    status.update(f"[dim]\N{BRAIN} {label}... ({elapsed:.1f}s)[/dim]")
+                elif quiet and first_content:
+                    status.update(f"[dim]\N{BRAIN} Generating... ({elapsed:.1f}s)[/dim]")
+                continue
+
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+
+            if not first_token:
+                first_token = True
+
+            if item.type == "thinking":
+                if not has_thinking:
+                    has_thinking = True
+                    status.stop()
+                    console.print("[dim italic]\N{BRAIN} Thinking:[/dim italic]")
+                console.print(item.text, end="", highlight=False, style="dim italic")
+            elif item.type == "content":
+                if not first_content:
+                    first_content = True
+                    elapsed = time.monotonic() - start
+                    if has_thinking:
+                        console.print()
+                        console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
+                    if quiet:
+                        # Re-engage spinner for content collection.
+                        if not has_thinking:
+                            status.update(f"[dim]\N{BRAIN} Generating... ({elapsed:.1f}s)[/dim]")
+                        else:
+                            status.start()
+                            status.update("[dim]\N{BRAIN} Generating...[/dim]")
+                    else:
+                        status.stop()
+                        console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
+                        console.print("[dim]Assistant:[/dim] ", end="")
+                if not quiet:
+                    console.print(item.text, end="", highlight=False)
+                chunks.append(item.text)
+    finally:
+        status.stop()
+        thread.join(timeout=5)
+
+    if not quiet:
+        console.print()
     return "".join(chunks).strip()
 
 
@@ -258,8 +342,7 @@ def run_decompose(description: str | None = None) -> list[Task] | None:
 
     for _turn in range(10):
         try:
-            console.print()
-            reply = _stream_reply(cfg, messages)
+            reply = _stream_reply(cfg, messages, quiet=True)
         except Exception as exc:
             console.print(f"[red]LLM error:[/red] {exc}")
             return None
@@ -271,7 +354,8 @@ def run_decompose(description: str | None = None) -> list[Task] | None:
         if subtask_data:
             break
 
-        # Get user answer.
+        # Not JSON — show the text that was collected silently.
+        console.print(f"[dim]Assistant:[/dim] {reply}")
         console.print()
         answer = Prompt.ask("[bold cyan]You[/bold cyan]")
 
@@ -289,8 +373,7 @@ def run_decompose(description: str | None = None) -> list[Task] | None:
                 }
             )
             try:
-                console.print()
-                reply = _stream_reply(cfg, messages)
+                reply = _stream_reply(cfg, messages, quiet=True)
             except Exception as exc:
                 console.print(f"[red]LLM error:[/red] {exc}")
                 return None
@@ -330,8 +413,7 @@ def run_decompose(description: str | None = None) -> list[Task] | None:
         # Send feedback to the LLM to revise.
         messages.append({"role": "user", "content": answer})
         try:
-            console.print()
-            reply = _stream_reply(cfg, messages)
+            reply = _stream_reply(cfg, messages, quiet=True)
         except Exception as exc:
             console.print(f"[red]LLM error:[/red] {exc}")
             return None
@@ -345,7 +427,8 @@ def run_decompose(description: str | None = None) -> list[Task] | None:
             _show_subtasks(subtasks)
             console.print()
         else:
-            # LLM responded with text — already displayed by _stream_reply.
+            # LLM responded with text — show what was collected.
+            console.print(f"[dim]Assistant:[/dim] {reply}")
             console.print()
 
     # Persist.

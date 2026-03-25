@@ -11,7 +11,10 @@ Flow:
 from __future__ import annotations
 
 import json
+import queue
 import re
+import threading
+import time
 
 from rich.console import Console
 from rich.panel import Panel
@@ -27,13 +30,70 @@ console = Console()
 
 
 def _stream_reply(cfg: ClawrityConfig, messages: list[Message]) -> str:
-    """Stream the LLM reply to the console, return the full text."""
+    """Stream the LLM reply with a live thinking indicator."""
+    q: queue.Queue = queue.Queue()
+
+    def _produce() -> None:
+        try:
+            for chunk in chat_stream(cfg, messages):
+                q.put(chunk)
+        except Exception as exc:
+            q.put(exc)
+        finally:
+            q.put(None)
+
+    thread = threading.Thread(target=_produce, daemon=True)
+    thread.start()
+
+    start = time.monotonic()
     chunks: list[str] = []
-    console.print("[dim]Assistant:[/dim] ", end="")
-    for chunk in chat_stream(cfg, messages):
-        console.print(chunk, end="", highlight=False)
-        chunks.append(chunk)
-    console.print()  # newline after streaming
+    first_token = False
+    first_content = False
+    has_thinking = False
+    status = console.status("[dim]\N{BRAIN} Thinking...[/dim]", spinner="dots")
+    status.start()
+
+    try:
+        while True:
+            try:
+                item = q.get(timeout=0.1)
+            except queue.Empty:
+                if not first_token:
+                    elapsed = time.monotonic() - start
+                    status.update(f"[dim]\N{BRAIN} Thinking... ({elapsed:.1f}s)[/dim]")
+                continue
+
+            if item is None:
+                break
+            if isinstance(item, Exception):
+                raise item
+
+            if not first_token:
+                first_token = True
+
+            if item.type == "thinking":
+                if not has_thinking:
+                    has_thinking = True
+                    status.stop()
+                    console.print("[dim italic]\N{BRAIN} Thinking:[/dim italic]")
+                console.print(item.text, end="", highlight=False, style="dim italic")
+            elif item.type == "content":
+                if not first_content:
+                    first_content = True
+                    elapsed = time.monotonic() - start
+                    if not has_thinking:
+                        status.stop()
+                    else:
+                        console.print()
+                    console.print(f"[dim]\N{BRAIN} Thought for {elapsed:.1f}s[/dim]")
+                    console.print("[dim]Assistant:[/dim] ", end="")
+                console.print(item.text, end="", highlight=False)
+                chunks.append(item.text)
+    finally:
+        status.stop()
+        thread.join(timeout=5)
+
+    console.print()
     return "".join(chunks).strip()
 
 
