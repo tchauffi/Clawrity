@@ -92,6 +92,12 @@ class LLMConfig(BaseModel):
     model: str = ""
     api_key: str | None = None
     base_url: str | None = None
+    max_context_tokens: int | None = None
+    """Optional hard override for the model's context window size.
+
+    When set, this value is used instead of auto-detection via LiteLLM.
+    Useful for local models whose context window cannot be probed.
+    """
 
     def effective_model(self) -> str:
         """Return the model string, falling back to the provider default."""
@@ -159,6 +165,8 @@ def _to_toml(cfg: ClawrityConfig) -> str:
     url = cfg.llm.effective_base_url()
     if url:
         lines.append(f'base_url = "{url}"')
+    if cfg.llm.max_context_tokens is not None:
+        lines.append(f"max_context_tokens = {cfg.llm.max_context_tokens}")
 
     lines.append("")
     lines.append("[storage]")
