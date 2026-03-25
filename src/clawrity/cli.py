@@ -15,14 +15,18 @@ def main() -> None:
 @click.argument("description", required=False)
 def clarify(description: str | None) -> None:
     """Start a conversational task clarification session."""
-    click.echo("🔍 Task clarification — coming soon.")
+    from clawrity.clarify import run_clarify
+
+    run_clarify(description)
 
 
 @main.command()
 @click.argument("description", required=False)
 def decompose(description: str | None) -> None:
     """Break down a task into subtasks."""
-    click.echo("🧩 Task decomposition — coming soon.")
+    from clawrity.decompose import run_decompose
+
+    run_decompose(description)
 
 
 @main.command()
